@@ -1,1 +1,154 @@
-<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>BentoPDF Bangla</title><style>body{font-family:system-ui;max-width:720px;margin:0 auto;padding:24px} a{color:#0369a1}</style></head><body><h1>📄 BentoPDF Bangla</h1><p>Privacy-first PDF toolkit — 50+ tools, files never leave your device.</p><p>Full app: <a href="https://github.com/alam00000/bentopdf">alam00000/bentopdf</a> (AGPL-3.0, v2.8.12, 19 Nov 2026).</p><p>Fix for this Bangla version: bundle the PDF engines locally instead of fetching them from jsDelivr by default, and ship a lightweight GitHub Pages static build with a Bangla UI — so it works fully offline / on slow connections in Bangladesh.</p></body></html>
+<!doctype html>
+<html lang="bn">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>BentoPDF Bangla — PDF মার্জ, স্প্লিট, রোটেট</title>
+<style>
+body{font-family:system-ui,"Noto Sans Bengali",sans-serif;max-width:860px;margin:0 auto;padding:24px;line-height:1.6;color:#111}
+h1{font-size:26px;margin:0 0 4px} .sub{color:#555;margin:0 0 20px}
+.card{border:1px solid #ddd;border-radius:12px;padding:16px;margin:14px 0}
+.drop{border:2px dashed #0369a1;border-radius:12px;padding:28px;text-align:center;color:#0369a1;cursor:pointer}
+.drop.over{background:#e0f2fe}
+button{padding:9px 16px;border-radius:8px;border:1px solid #0369a1;background:#0369a1;color:#fff;cursor:pointer;margin:4px 4px 4px 0}
+button.ghost{background:#fff;color:#0369a1}
+button:disabled{opacity:.45;cursor:not-allowed}
+input[type=text]{padding:8px;border:1px solid #bbb;border-radius:8px;width:260px;max-width:100%}
+table{width:100%;border-collapse:collapse;margin-top:10px}
+td,th{border-bottom:1px solid #eee;padding:7px 6px;text-align:left;font-size:14px}
+td .mini{padding:3px 8px;font-size:13px;margin:0 2px}
+#status{color:#065f46;font-weight:600}
+#err{color:#b91c1c;font-weight:600}
+small{color:#666}
+</style>
+</head>
+<body>
+<h1>📄 BentoPDF Bangla</h1>
+<p class="sub">প্রাইভেসি-ফার্স্ট PDF টুল — ফাইল আপনার ডিভাইস ছাড়ে না, সব কাজ ব্রাউজারেই হয়।</p>
+
+<div class="card">
+  <div class="drop" id="drop">📂 PDF ফাইল এখানে ছাড়ুন, অথবা ক্লিক করে বেছে নিন
+    <input type="file" id="picker" accept="application/pdf,.pdf" multiple hidden>
+  </div>
+  <p id="status"></p><p id="err"></p>
+  <small>ইঞ্জিন: pdf-lib 1.17.1 — এই রেপোতেই আছে (pdf-lib.min.js), CDN থেকে আনে না, তাই স্লো নেটেও চলে।</small>
+</div>
+
+<div class="card" id="pagesCard" hidden>
+  <h2 style="margin:0 0 8px">পাতাগুলো (<span id="count">0</span>টি)</h2>
+  <label><input type="checkbox" id="keepAll" checked> সব রাখুন</label>
+  <table><thead><tr><th>✓</th><th>ফাইল</th><th>পাতা</th><th>সাইজ</th><th>ঘোরানো</th><th>সাজান</th></tr></thead>
+  <tbody id="rows"></tbody></table>
+</div>
+
+<div class="card">
+  <h2 style="margin:0 0 8px">ওয়াটারমার্ক (ঐচ্ছিক)</h2>
+  <input type="text" id="wm" placeholder="যেমন: BentoPDF Bangla" value="">
+  <small>খালি রাখলে ওয়াটারমার্ক বসবে না।</small>
+</div>
+
+<div class="card">
+  <button id="mergeBtn" disabled>⬇️ মার্জ করে ডাউনলোড করুন</button>
+  <button id="splitBtn" class="ghost" disabled>✂️ প্রতি পাতা আলাদা PDF ডাউনলোড</button>
+  <button id="clearBtn" class="ghost">🗑️ সব মুছুন</button>
+  <p><small>মার্জ: টিক দেওয়া পাতাগুলো উপরের ক্রমেই এক PDF হবে। রোটেট ৯০° করে ঘোরায়। স্প্লিট: প্রতিটি টিক দেওয়া পাতা আলাদা PDF ফাইলে নামবে।</small></p>
+</div>
+
+<p><small>মূল অ্যাপ: <a href="https://github.com/alam00000/bentopdf">alam00000/bentopdf</a> (AGPL-3.0)। এই পাতাটি তার হালকা Bangla সংস্করণ — ৫০+ টুলের পুরো সেট নয়, মার্জ/স্প্লিট/রোটেট/ওয়াটারমার্ক এখানে সত্যিই কাজ করে।</small></p>
+
+<script src="./pdf-lib.min.js"></script>
+<script>
+const { PDFDocument, degrees, rgb, StandardFonts } = PDFLib;
+let pages = []; // {src, srcName, srcPage, width, height, rotation, keep}
+const $ = id => document.getElementById(id);
+const status = m => { $('status').textContent = m; $('err').textContent=''; };
+const error = m => { $('err').textContent = m; };
+
+function fmt(n){ return n>=1024*1024 ? (n/1024/1024).toFixed(1)+' MB' : Math.round(n/1024)+' KB'; }
+
+async function addFiles(files){
+  for (const f of files){
+    if (f.type !== 'application/pdf' && !f.name.toLowerCase().endsWith('.pdf')){ error(f.name+' — PDF ফাইল নয়, বাদ দেওয়া হলো।'); continue; }
+    try{
+      const buf = await f.arrayBuffer();
+      const doc = await PDFDocument.load(buf, { ignoreEncryption: true });
+      const n = doc.getPageCount();
+      for (let i=0;i<n;i++){
+        const p = doc.getPage(i);
+        pages.push({ src:f.name, bytes:buf, srcPage:i, w:p.getWidth(), h:p.getHeight(), rot:0, keep:true });
+      }
+      status(f.name+' — '+n+' পাতা যোগ হয়েছে। মোট '+pages.length+' পাতা।');
+    }catch(e){ error(f.name+' খোলা যায়নি: '+(e && e.message ? e.message : e)); }
+  }
+  render();
+}
+function render(){
+  $('pagesCard').hidden = pages.length===0;
+  $('count').textContent = pages.filter(p=>p.keep).length + ' / ' + pages.length;
+  $('mergeBtn').disabled = $('splitBtn').disabled = !pages.some(p=>p.keep);
+  const tb = $('rows'); tb.innerHTML='';
+  pages.forEach((p,idx)=>{
+    const tr = document.createElement('tr');
+    tr.innerHTML = '<td><input type="checkbox" '+(p.keep?'checked':'')+' data-i="'+idx+'"></td>'
+      + '<td>'+p.src+'</td><td>'+(p.srcPage+1)+'</td>'
+      + '<td>'+Math.round(p.w)+'×'+Math.round(p.h)+'</td>'
+      + '<td>'+p.rot+'°</td>'
+      + '<td><button class="mini" data-act="rot" data-i="'+idx+'">↻ 90°</button>'
+      + '<button class="mini" data-act="up" data-i="'+idx+'">↑</button>'
+      + '<button class="mini" data-act="dn" data-i="'+idx+'">↓</button></td>';
+    tb.appendChild(tr);
+  });
+  tb.querySelectorAll('input[type=checkbox]').forEach(c=>c.onchange=()=>{ pages[+c.dataset.i].keep=c.checked; render(); });
+  tb.querySelectorAll('button').forEach(b=>b.onclick=()=>{
+    const i=+b.dataset.i, a=b.dataset.act;
+    if(a==='rot') pages[i].rot=(pages[i].rot+90)%360;
+    if(a==='up' && i>0){ const t=pages[i-1]; pages[i-1]=pages[i]; pages[i]=t; }
+    if(a==='dn' && i<pages.length-1){ const t=pages[i+1]; pages[i+1]=pages[i]; pages[i]=t; }
+    render();
+  });
+}
+$('keepAll').onchange = e => { pages.forEach(p=>p.keep=e.target.checked); render(); };
+
+function download(bytes, name){
+  const a=document.createElement('a');
+  a.href=URL.createObjectURL(new Blob([bytes],{type:'application/pdf'}));
+  a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href), 5000);
+}
+async function buildDoc(list){
+  const out = await PDFDocument.create();
+  const font = await out.embedFont(StandardFonts.Helvetica);
+  const wm = $('wm').value.trim();
+  const bySrc = {};
+  for (const p of list){
+    if(!bySrc[p.src]) bySrc[p.src]=await PDFDocument.load(p.bytes,{ignoreEncryption:true});
+    const [cp]=await out.copyPages(bySrc[p.src],[p.srcPage]);
+    if(p.rot) cp.setRotation(degrees((cp.getRotation().angle+p.rot)%360));
+    out.addPage(cp);
+    if(wm){
+      const pg=out.getPage(out.getPageCount()-1);
+      const {width:w,height:h}=pg.getSize();
+      pg.drawText(wm,{x:w/2-60,y:h/2,size:28,font,color:rgb(0.6,0.6,0.6),opacity:0.35,rotate:degrees(45)});
+    }
+  }
+  return out.save();
+}
+$('mergeBtn').onclick = async ()=>{
+  try{ status('মার্জ হচ্ছে…'); const b=await buildDoc(pages.filter(p=>p.keep)); download(b,'bentopdf-merged.pdf'); status('✅ মার্জ PDF ডাউনলোড হয়েছে ('+pages.filter(p=>p.keep).length+' পাতা)।'); }
+  catch(e){ error('মার্জ ব্যর্থ: '+(e&&e.message?e.message:e)); }
+};
+$('splitBtn').onclick = async ()=>{
+  try{
+    const kept=pages.filter(p=>p.keep); status('স্প্লিট হচ্ছে…');
+    for(let i=0;i<kept.length;i++){ const b=await buildDoc([kept[i]]); download(b,'bentopdf-page-'+(i+1)+'.pdf'); await new Promise(r=>setTimeout(r,250)); }
+    status('✅ '+kept.length+'টি আলাদা PDF ডাউনলোড হয়েছে।');
+  }catch(e){ error('স্প্লিট ব্যর্থ: '+(e&&e.message?e.message:e)); }
+};
+$('clearBtn').onclick = ()=>{ pages=[]; $('wm').value=''; render(); status(''); };
+const drop=$('drop');
+drop.onclick=()=>$('picker').click();
+$('picker').onchange=e=>addFiles(e.target.files);
+['dragover','dragenter'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.add('over');}));
+['dragleave','drop'].forEach(ev=>drop.addEventListener(ev,e=>{e.preventDefault();drop.classList.remove('over');}));
+drop.addEventListener('drop',e=>addFiles(e.dataTransfer.files));
+</script>
+</body></html>
