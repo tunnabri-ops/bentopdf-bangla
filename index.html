@@ -44,7 +44,7 @@ small{color:#666}
 <div class="card">
   <h2 style="margin:0 0 8px">ওয়াটারমার্ক (ঐচ্ছিক)</h2>
   <input type="text" id="wm" placeholder="যেমন: BentoPDF Bangla" value="">
-  <small>খালি রাখলে ওয়াটারমার্ক বসবে না।</small>
+  <small>খালি রাখলে ওয়াটারমার্ক বসবে না। বাংলা ওয়াটারমার্কও বসে — যেমন: বাংলা ওয়াটারমার্ক।</small>
 </div>
 
 <div class="card">
@@ -56,10 +56,13 @@ small{color:#666}
 
 <p><small>মূল অ্যাপ: <a href="https://github.com/alam00000/bentopdf">alam00000/bentopdf</a> (AGPL-3.0)। এই পাতাটি তার হালকা Bangla সংস্করণ — ৫০+ টুলের পুরো সেট নয়, মার্জ/স্প্লিট/রোটেট/ওয়াটারমার্ক এখানে সত্যিই কাজ করে।</small></p>
 
+<script src="./regenerator-runtime.js"></script>
+<script src="./fontkit.umd.min.js"></script>
 <script src="./pdf-lib.min.js"></script>
 <script>
 const { PDFDocument, degrees, rgb, StandardFonts } = PDFLib;
-let pages = []; // {src, srcName, srcPage, width, height, rotation, keep}
+let pages = []; // {src, srcId, bytes, srcPage, w, h, rot, keep}
+let srcSeq = 0; // unique id per added file — two files may share a name, never an id
 const $ = id => document.getElementById(id);
 const status = m => { $('status').textContent = m; $('err').textContent=''; };
 const error = m => { $('err').textContent = m; };
@@ -73,9 +76,10 @@ async function addFiles(files){
       const buf = await f.arrayBuffer();
       const doc = await PDFDocument.load(buf, { ignoreEncryption: true });
       const n = doc.getPageCount();
+      const srcId = 'f' + (++srcSeq);
       for (let i=0;i<n;i++){
         const p = doc.getPage(i);
-        pages.push({ src:f.name, bytes:buf, srcPage:i, w:p.getWidth(), h:p.getHeight(), rot:0, keep:true });
+        pages.push({ src:f.name, srcId, bytes:buf, srcPage:i, w:p.getWidth(), h:p.getHeight(), rot:0, keep:true });
       }
       status(f.name+' — '+n+' পাতা যোগ হয়েছে। মোট '+pages.length+' পাতা।');
     }catch(e){ error(f.name+' খোলা যায়নি: '+(e && e.message ? e.message : e)); }
@@ -114,20 +118,75 @@ function download(bytes, name){
   a.href=URL.createObjectURL(new Blob([bytes],{type:'application/pdf'}));
   a.download=name; a.click(); setTimeout(()=>URL.revokeObjectURL(a.href), 5000);
 }
+// --- watermark fonts ---
+// Helvetica (WinAnsi) cannot encode Bangla, so a Bangla-capable font is vendored
+// (NotoSansBengali-Regular.ttf + @pdf-lib/fontkit, both local files — no CDN).
+// The font file is fetched only when the watermark actually needs it.
+let bnFontBytes = null;
+let bnFkFont = null; // fontkit font object, for hasGlyphForCodePoint checks
+async function loadBengaliFontBytes(){
+  if (bnFontBytes) return bnFontBytes;
+  const res = await fetch('./NotoSansBengali-Regular.ttf');
+  if (!res.ok) throw new Error('NotoSansBengali-Regular.ttf ফাইলটি পাওয়া যায়নি।');
+  bnFontBytes = await res.arrayBuffer();
+  return bnFontBytes;
+}
+function canEncode(font, ch){ try{ font.encodeText(ch); return true; }catch(e){ return false; } }
+// fontkit never throws for a missing glyph (it maps to .notdef), so ask the
+// font directly whether it has the glyph — otherwise an emoji would render
+// as an empty box instead of a clear error.
+function bnHasGlyph(ch){ return !!bnFkFont && bnFkFont.hasGlyphForCodePoint(ch.codePointAt(0)); }
+// Split the watermark into runs, each drawn with a font that has its glyphs:
+// Latin runs -> Helvetica, everything else (Bangla etc.) -> the Bengali font.
+function splitRuns(text, helv, bnFont){
+  const runs=[]; let cur='', curFont=null;
+  for (const ch of text){
+    const f = canEncode(helv, ch) ? helv : (bnFont && bnHasGlyph(ch) ? bnFont : null);
+    if (!f) throw new Error('ওয়াটারমার্কে এমন অক্ষর আছে যা লেখা যায় না: "'+ch+'"');
+    if (curFont===null || f===curFont) cur+=ch;
+    else { runs.push({text:cur, font:curFont}); cur=ch; }
+    curFont=f;
+  }
+  if (cur) runs.push({text:cur, font:curFont});
+  return runs;
+}
+function drawWatermark(pg, wm, w, h, helv, bnFont){
+  const size=28, angle=45, rad=angle*Math.PI/180;
+  const runs=splitRuns(wm, helv, bnFont);
+  const widths=runs.map(r=>r.font.widthOfTextAtSize(r.text, size));
+  const total=widths.reduce((a,b)=>a+b,0);
+  const x0=w/2-total/2, y0=h/2;
+  let acc=0;
+  runs.forEach((r,i)=>{
+    pg.drawText(r.text,{x:x0+acc*Math.cos(rad), y:y0+acc*Math.sin(rad), size, font:r.font, color:rgb(0.6,0.6,0.6), opacity:0.35, rotate:degrees(angle)});
+    acc+=widths[i];
+  });
+}
 async function buildDoc(list){
   const out = await PDFDocument.create();
-  const font = await out.embedFont(StandardFonts.Helvetica);
+  if (typeof fontkit !== 'undefined') out.registerFontkit(fontkit);
+  const helv = await out.embedFont(StandardFonts.Helvetica);
   const wm = $('wm').value.trim();
+  let bnFont = null;
+  if (wm && /[^\x00-\xFF]/.test(wm)){
+    try{
+      const bytes = await loadBengaliFontBytes();
+      bnFont = await out.embedFont(bytes, { subset:true });
+      if (typeof fontkit !== 'undefined') bnFkFont = fontkit.create(bytes);
+    }catch(e){
+      throw new Error('বাংলা ওয়াটারমার্ক বসানো যায়নি — '+(e&&e.message?e.message:e)+' ইংরেজি ওয়াটারমার্ক ব্যবহার করুন।');
+    }
+  }
   const bySrc = {};
   for (const p of list){
-    if(!bySrc[p.src]) bySrc[p.src]=await PDFDocument.load(p.bytes,{ignoreEncryption:true});
-    const [cp]=await out.copyPages(bySrc[p.src],[p.srcPage]);
+    if(!bySrc[p.srcId]) bySrc[p.srcId]=await PDFDocument.load(p.bytes,{ignoreEncryption:true});
+    const [cp]=await out.copyPages(bySrc[p.srcId],[p.srcPage]);
     if(p.rot) cp.setRotation(degrees((cp.getRotation().angle+p.rot)%360));
     out.addPage(cp);
     if(wm){
       const pg=out.getPage(out.getPageCount()-1);
       const {width:w,height:h}=pg.getSize();
-      pg.drawText(wm,{x:w/2-60,y:h/2,size:28,font,color:rgb(0.6,0.6,0.6),opacity:0.35,rotate:degrees(45)});
+      drawWatermark(pg, wm, w, h, helv, bnFont);
     }
   }
   return out.save();
